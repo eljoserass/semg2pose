@@ -70,6 +70,8 @@ Every notebook starts with a setup cell that only acts on Colab: it clones this 
 submodule and runs `scripts/colab_setup.sh` (pip install of torch 2.3.1 + the three editable
 packages). Select *Runtime → Change runtime type → Runtime version 2026.07* (Python 3.12) first,
 run the setup cell, restart the session when asked, then run the notebook from the top.
+`scaling_pose_latents.ipynb` is the exception: it only needs packages Colab ships, so its setup cell just
+clones the repo and imports `src/` directly (any runtime, no install, no restart).
 
 ## Notebooks
 

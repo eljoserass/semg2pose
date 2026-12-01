@@ -10,12 +10,15 @@ a ~0.3 MB `.npz`:
     ok   (T,)    bool      inverse-kinematics tracking valid (eroded by 150 ms on each side)
 
 and the raw bytes are dropped. Files already on disk (mini or partial dataset) are read locally.
+On Colab, `save_shards` / `restore_shards` persist the cache to Google Drive as a few big files.
 """
 
 import gzip
 import http.client
 import io
 import json
+import shutil
+import tarfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -81,8 +84,9 @@ class _Fetcher:
     def get(self, name):
         offset, size = self.index[name]
         for attempt in range(6):
+            reused = getattr(self.local, "conn", None) is not None
             try:
-                if getattr(self.local, "conn", None) is None:
+                if not reused:
                     self.local.conn = http.client.HTTPSConnection(HOST, timeout=120)
                 self.local.conn.request("GET", TAR_PATH, headers={"Range": f"bytes={offset}-{offset + size - 1}"})
                 r = self.local.conn.getresponse()
@@ -94,6 +98,8 @@ class _Fetcher:
                 self.local.conn = None
                 if attempt == 5:
                     raise
+                if reused and isinstance(ex, (ConnectionResetError, BrokenPipeError)):
+                    continue        # S3 closed an idle keep-alive connection: reconnect at once, quietly
                 print(f"retry {name}: {ex}", flush=True)
                 time.sleep(2 + 2 * attempt)
 
@@ -147,3 +153,51 @@ def build_cache(filenames, cache_dir, local_dirs=(), n_threads=8, index=None, ve
 def load_compact(cache_dir, filename):
     with np.load(Path(cache_dir) / f"{filename}.npz") as z:
         return {k: z[k] for k in z.files}
+
+
+# Google Drive's FUSE mount on Colab breaks under thousands of small parallel writes ("Transport endpoint is
+# not connected"), so on Colab the cache lives on the VM's disk and is persisted to Drive as a few big tar
+# files ("shards"), written once each and extracted at the start of the next session.
+
+def save_shards(cache_dir, filenames, shard_dir, per_shard=1000):
+    """Pack these cached recordings into new uncompressed tars of <= `per_shard` files in `shard_dir`.
+
+    Each tar is built on the local disk next to `cache_dir` and then copied in one go. Returns the shard paths.
+    """
+    cache_dir, shard_dir = Path(cache_dir), Path(shard_dir)
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    filenames, paths = list(filenames), []
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for i in range(0, len(filenames), per_shard):
+        part = filenames[i:i + per_shard]
+        path = shard_dir / f"shard-{stamp}-{i // per_shard:03d}-{len(part)}.tar"
+        tmp = cache_dir.parent / f"{path.name}.tmp"
+        with tarfile.open(tmp, "w") as tar:
+            for name in part:
+                tar.add(cache_dir / f"{name}.npz", arcname=f"{name}.npz")
+        shutil.copyfile(tmp, path)
+        tmp.unlink()
+        paths.append(path)
+    return paths
+
+
+def restore_shards(shard_dir, cache_dir):
+    """Extract every shard in `shard_dir` into `cache_dir`, skipping recordings already there.
+
+    Returns the set of recording names (without .npz) that the shards hold, extracted now or not.
+    """
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    held = set()
+    for shard in sorted(Path(shard_dir).glob("shard-*.tar")):
+        with tarfile.open(shard) as tar:
+            for m in tar.getmembers():
+                name = Path(m.name).name                      # flat names only, nothing outside cache_dir
+                if not (m.isfile() and name.endswith(".npz")):
+                    continue
+                if not (cache_dir / name).exists():
+                    with tar.extractfile(m) as src, open(cache_dir / f"{name}.tmp", "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    (cache_dir / f"{name}.tmp").replace(cache_dir / name)
+                held.add(name[:-len(".npz")])
+    return held
