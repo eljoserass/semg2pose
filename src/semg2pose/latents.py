@@ -162,5 +162,40 @@ class VAELatent(AELatent):
         return self.encoder(x).chunk(2, dim=1)[0]
 
 
+class FSQLatent(AELatent):
+    """Finite scalar quantisation (Mentzer et al. 2023), a discrete latent: same layers as AELatent, but each of the
+    k code dimensions is squashed and rounded to one of `levels` values,
+
+        z = round(tanh(e(x)) * (levels - 1) / 2)   in {-(levels-1)/2, ..., (levels-1)/2}^k,
+
+    so every pose maps to one of levels**k codes: a vocabulary of postures, like a VQ-VAE but without a learned
+    codebook (no unused codes). Training passes gradients through the rounding unchanged (straight-through).
+    decode() snaps its input to the grid first, so a continuous prediction of z (e.g. from an EMG decoder) is
+    read as the nearest code.
+    """
+
+    name = "FSQ (discrete)"
+
+    def __init__(self, k, seed=0, levels=5, **kw):
+        if levels % 2 == 0:
+            raise ValueError("use an odd number of levels (symmetric grid around 0)")
+        super().__init__(k, seed=seed, **kw)
+        self.levels = levels
+        self.half = (levels - 1) / 2
+
+    def _quantise(self, h):
+        b = torch.tanh(h) * self.half
+        return b + (torch.round(b) - b).detach()     # forward: round; backward: identity
+
+    def _loss(self, x):
+        return ((self.decoder(self._quantise(self.encoder(x))) - x) ** 2).mean()
+
+    def _code(self, x):
+        return self._quantise(self.encoder(x))
+
+    def decode(self, Z):
+        return super().decode(np.clip(np.round(Z), -self.half, self.half))
+
+
 METHODS = {"PCA": PCALatent, "sparse PCA": SparsePCALatent, "autoencoder": AELatent, "VAE": VAELatent,
-           "random (control)": RandomLatent}
+           "FSQ (discrete)": FSQLatent, "random (control)": RandomLatent}
